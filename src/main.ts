@@ -72,10 +72,15 @@ export default class RecipeGrabber extends Plugin {
    * The main function to go get the recipe, and format it for the template
    */
   async fetchRecipes(_url: string): Promise<Recipe[]> {
-    const url = new URL(_url);
+    let url: URL;
+    try {
+      url = new URL(_url);
+    } catch (err) {
+      throw new Error("Not a valid url");
+    }
 
     if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return Promise.reject("Not a valid url");
+      throw new Error("Not a valid url");
     }
 
     new Notice(`Fetching: ${url.href}`);
@@ -90,7 +95,8 @@ export default class RecipeGrabber extends Plugin {
         },
       });
     } catch (err) {
-      return Promise.reject("Not a valid url");
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to download ${url.href} (${reason})`);
     }
 
     const $ = cheerio.load(response.text, {});
@@ -140,12 +146,17 @@ export default class RecipeGrabber extends Plugin {
 
     // parse the dom of the page and look for any schema.org/Recipe
     $('script[type="application/ld+json"]').each((i, el) => {
-      const content = $(el).text()?.trim();
-      const json = JSON.parse(content);
+      // a malformed block shouldn't stop us from finding a recipe in another one
+      try {
+        const content = $(el).text()?.trim();
+        const json = JSON.parse(content);
 
-      // to make things consistent, we'll put all recipes into an array
-      const data = Array.isArray(json) ? json : [json];
-      handleSchemas(data);
+        // to make things consistent, we'll put all recipes into an array
+        const data = Array.isArray(json) ? json : [json];
+        handleSchemas(data);
+      } catch (err) {
+        console.warn("Recipe Grabber: skipping malformed ld+json block", err);
+      }
     });
 
     return recipes;
@@ -219,6 +230,16 @@ export default class RecipeGrabber extends Plugin {
     const markdown = handlebars.compile(this.settings.recipeTemplate);
     try {
       const recipes = await this.fetchRecipes(url);
+
+      // too often, the recipe isn't there or malformed, lets let the user know
+      // before we create or touch any notes.
+      if (recipes?.length === 0) {
+        new Notice(
+          "A validated recipe scheme was not found on this page, sorry!\n\nIf you think this is an error, please open an issue on github.",
+        );
+        return;
+      }
+
       let view = this.settings.saveInActiveFile
         ? this.app.workspace.getActiveViewOfType(MarkdownView)
         : null;
@@ -261,14 +282,6 @@ export default class RecipeGrabber extends Plugin {
         view.editor.setValue("");
       }
 
-      // too often, the recipe isn't there or malformed, lets let the user know.
-      if (recipes?.length === 0) {
-        new Notice(
-          "A validated recipe scheme was not found on this page, sorry!\n\nIf you think this is an error, please open an issue on github.",
-        );
-        return;
-      }
-
       // pages can have multiple recipes, lets add them all
       for (const recipe of recipes) {
         if (this.settings.debug) {
@@ -277,14 +290,12 @@ export default class RecipeGrabber extends Plugin {
         }
         // this will download the images and replace the json "recipe.image" value with the path of the image file.
         if (this.settings.saveImg && file) {
-          const filename = (recipe?.name as string)
-            // replace any whitespace with dashes
-            ?.replace(/\s+/g, "-")
-            // replace disallowed characters
-            .replace(/"|\*|\\|\/|<|>|:|\?/g, "");
-          if (!filename) {
-            return;
-          }
+          const filename =
+            (recipe?.name as string)
+              // replace any whitespace with dashes
+              ?.replace(/\s+/g, "-")
+              // replace disallowed characters
+              .replace(/"|\*|\\|\/|<|>|:|\?/g, "") || file.basename;
 
           if (this.settings.imgFolder != "") {
             await this.folderCheck(this.settings.imgFolder);
@@ -298,13 +309,12 @@ export default class RecipeGrabber extends Plugin {
             recipe.image = imgFile.path;
           }
 
-          if (!Array.isArray(recipe.recipeInstructions)) {
-            return;
-          }
-
-          // Getting all the images in instructions
+          // Getting all the images in instructions (plain text instructions have none)
+          const instructions = Array.isArray(recipe.recipeInstructions)
+            ? recipe.recipeInstructions
+            : [];
           let imageCounter = 0;
-          for (const instruction of recipe.recipeInstructions) {
+          for (const instruction of instructions) {
             if (instruction.image) {
               const imgFile = await this.fetchImage(
                 filename,
@@ -357,10 +367,9 @@ export default class RecipeGrabber extends Plugin {
         }
       }
     } catch (error) {
-      if (this.settings.debug) {
-        console.error(error);
-      }
-      return;
+      console.error("Recipe Grabber:", error);
+      const reason = error instanceof Error ? error.message : String(error);
+      new Notice(`Could not import recipe: ${reason}`);
     }
   };
 
